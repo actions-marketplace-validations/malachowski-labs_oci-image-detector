@@ -8,7 +8,7 @@ import (
 
 	"github.com/google/go-containerregistry/pkg/name"
 
-	"github.com/malachowski-labs/oci-image-detector/internal/domain"
+	"github.com/malachowski-labs/oci-image-detector/pkg/domain"
 )
 
 // candidateRe matches strings that are likely OCI image references.
@@ -74,7 +74,7 @@ func Candidates(s string) []string {
 func Parse(raw string) domain.ImageRef {
 	// Reject strings containing template placeholders — they cannot be resolved
 	// at scan time and must be kept as raw-only findings.
-	if containsTemplate(raw) {
+	if ContainsTemplate(raw) {
 		return domain.NewImageRef(raw)
 	}
 
@@ -99,13 +99,7 @@ func Parse(raw string) domain.ImageRef {
 		tag = tagFromTaggedDigest(raw)
 	}
 
-	parsed, err := domain.NewParsedImageRef(raw, registry, repository, tag, digest)
-	if err != nil {
-		// Registry or repository were empty after parsing — return raw only.
-		return domain.NewImageRef(raw)
-	}
-
-	return parsed
+	return domain.NewParsedImageRef(raw, registry, repository, tag, digest)
 }
 
 // tagFromTaggedDigest extracts the tag from a "name:tag@digest" reference, or
@@ -124,63 +118,51 @@ func tagFromTaggedDigest(raw string) string {
 	return ""
 }
 
-// LooksLikeImage reports whether ref is likely an OCI image reference worth
-// reporting. Detectors use this to filter false positives after calling Parse:
-//
-//   - Parsed refs: require "/" or ":" in the raw string so that plain words
-//     (e.g. "enabled", "true") that go-containerregistry silently accepts as
-//     index.docker.io/library/<word>:latest are not emitted as findings.
-//   - Unparsed refs (unresolvable template placeholders): require a version
-//     qualifier (":" or "@sha256:") because an expression without a version
-//     component is unlikely to identify a specific image.
-func LooksLikeImage(ref domain.ImageRef) bool {
-	if ref.Parsed {
-		return strings.ContainsAny(ref.Raw, "/:") || strings.Contains(ref.Raw, "@sha256:")
-	}
-	// Unparsed path: only version-qualified template refs are emitted.
-	return strings.Contains(ref.Raw, ":") || strings.Contains(ref.Raw, "@sha256:")
-}
-
-// IgnoreAnnotation is the inline marker that suppresses detection for a single
-// line. When any detector finds this string on a line (or logical instruction),
-// all image references on that line are dropped from the output.
-//
-// Usage examples:
-//
-//	# Dockerfile
-//	FROM nginx:latest  # oci-image-detector:ignore
-//
-//	# Go / any text file
-//	// "localhost:5000/image:v1" -> "localhost:5000/image"  // oci-image-detector:ignore
-//
-//	# Terraform HCL
-//	image = "localhost:5000/example:v1"  # oci-image-detector:ignore
-const IgnoreAnnotation = "oci-image-detector:ignore"
-
-// IsIgnoredLine reports whether line carries the inline suppression annotation.
-// The annotation must appear as a whole token — it must not be immediately
-// followed by a letter, digit, or underscore, so that a longer marker like
-// "oci-image-detector:ignoreXYZ" is not treated as a match.
-func IsIgnoredLine(line string) bool {
-	idx := strings.Index(line, IgnoreAnnotation)
-	if idx < 0 {
-		return false
-	}
-	rest := line[idx+len(IgnoreAnnotation):]
-	return rest == "" || !isWordChar(rest[0])
-}
-
-// isWordChar reports whether b is a letter, digit, or underscore.
-func isWordChar(b byte) bool {
-	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
-}
-
-// containsTemplate reports whether s contains a known template placeholder
-// that cannot be resolved at scan time. Each check is annotated with the
-// template syntax it targets.
-func containsTemplate(s string) bool {
+// ContainsTemplate reports whether s contains a known template placeholder
+// that cannot be resolved at scan time. Parse returns such a string unparsed;
+// detectors use this to tell that case from a string that is not a reference.
+// Each check is annotated with the template syntax it targets.
+func ContainsTemplate(s string) bool {
 	return strings.Contains(s, "$") || // shell: $VAR, ${VAR}; Terraform: ${var.x}; K8s: $(VAR)
 		strings.Contains(s, "{{") || // Go/Helm templates: {{ .Values.tag }}
 		strings.Contains(s, "%(") || // Python %-format strings: %(key)s
 		strings.Contains(s, "#{") // Ruby string interpolation: #{expr}
+}
+
+// sourceFileExtensions are file extensions that identify a source-code or
+// markup file. An OCI repository path never ends in one of these, so a
+// candidate whose final path segment carries such an extension is a file
+// reference (e.g. a Go stack trace "github.com/org/repo/main.go:47", where the
+// ":47" is a line number, not a tag) rather than an image reference.
+//
+// A numeric-tag filter would also reject those stack traces, but it would
+// wrongly drop legitimate host-qualified images with integer tags such as
+// "gcr.io/proj/redis:7" — so we key off the source-file extension instead.
+var sourceFileExtensions = map[string]bool{
+	"go": true, "py": true, "js": true, "ts": true, "jsx": true, "tsx": true,
+	"rb": true, "java": true, "rs": true, "c": true, "cc": true, "cpp": true,
+	"cxx": true, "h": true, "hpp": true, "cs": true, "php": true, "kt": true,
+	"kts": true, "swift": true, "scala": true, "sh": true, "bash": true,
+	"pl": true, "pm": true, "lua": true, "ex": true, "exs": true, "erl": true,
+	"clj": true, "dart": true, "groovy": true, "m": true, "mm": true,
+}
+
+// IsSourceFile reports whether ref's repository path points at a source-code
+// file (its final path segment ends in a known source-file extension) rather
+// than at an image. Detectors that scan text with Candidates use it to drop
+// file:line references that happen to match the image-reference shape.
+func IsSourceFile(ref domain.ImageRef) bool {
+	repo := ref.Repository
+	if repo == "" {
+		repo = ref.Raw
+	}
+	last := repo
+	if i := strings.LastIndexByte(repo, '/'); i >= 0 {
+		last = repo[i+1:]
+	}
+	dot := strings.LastIndexByte(last, '.')
+	if dot < 0 {
+		return false
+	}
+	return sourceFileExtensions[last[dot+1:]]
 }

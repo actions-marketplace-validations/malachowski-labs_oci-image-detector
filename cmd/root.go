@@ -8,24 +8,19 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"slices"
+	"strings"
 	"syscall"
 
 	"github.com/spf13/cobra"
 	"go.uber.org/zap"
 
-	"github.com/malachowski-labs/oci-image-detector/internal/adapter/dockerfile"
-	"github.com/malachowski-labs/oci-image-detector/internal/adapter/generic"
-	"github.com/malachowski-labs/oci-image-detector/internal/adapter/githubactions"
-	"github.com/malachowski-labs/oci-image-detector/internal/adapter/helm"
 	"github.com/malachowski-labs/oci-image-detector/internal/adapter/reporter"
-	"github.com/malachowski-labs/oci-image-detector/internal/adapter/terraform"
-	"github.com/malachowski-labs/oci-image-detector/internal/port"
 	"github.com/malachowski-labs/oci-image-detector/internal/service"
+	"github.com/malachowski-labs/oci-image-detector/pkg/port"
+	"github.com/malachowski-labs/oci-image-detector/pkg/registry"
 )
 
-// builtinExcludes are patterns always applied before user-supplied --exclude
-// values. Users cannot override these; they represent paths that should never
-// be scanned regardless of the invocation context.
 // builtinExcludes are patterns always prepended to user-supplied --exclude
 // values. These paths should never be scanned regardless of the invocation
 // context and cannot be overridden by the caller.
@@ -44,6 +39,7 @@ type options struct {
 	directory     string
 	exclude       []string
 	excludeImages []string
+	disable       []string
 	outputFile    string
 	verbose       bool
 	allowEmpty    bool
@@ -77,7 +73,7 @@ When --output-file is set a machine-readable JSON report is also written.
 
 Exit codes:
   0  scan completed; findings (or --allow-empty set)
-  1  scan error, or no findings found and --allow-empty not set`,
+  1  scan or report error, or no findings found and --allow-empty not set`,
 
 		// Suppress the default "Usage:" dump on RunE errors and cobra's own
 		// error printing so we control the format ourselves in Execute.
@@ -95,6 +91,8 @@ Exit codes:
 		"Glob pattern to exclude (repeatable, doublestar syntax, e.g. 'vendor/**')")
 	f.StringArrayVar(&opts.excludeImages, "exclude-images", nil,
 		"Glob pattern to exclude by image reference (repeatable, doublestar syntax, e.g. 'localhost:5000/**')")
+	f.StringArrayVar(&opts.disable, "disable-detector", nil,
+		"Detector to turn off by name (repeatable; available: "+strings.Join(registry.Default().Names(), ", ")+")")
 	f.StringVarP(&opts.outputFile, "output-file", "o", "",
 		"Write findings as JSON to this file (in addition to stdout)")
 	f.BoolVarP(&opts.verbose, "verbose", "v", false, "Enable debug logging on stderr")
@@ -114,22 +112,16 @@ func run(ctx context.Context, opts options) error {
 	ctx, cancel := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
 
-	scanner := service.NewScanService(
-		[]port.Detector{
-			// Order matters: first match wins. Specialist detectors before generic.
-			dockerfile.New(),
-			helm.New(),
-			githubactions.New(),
-			generic.New(),
-		},
-		[]port.DirectoryAwareDetector{
-			terraform.New(),
-		},
-		log,
-	)
+	// Detectors register themselves; see detectors.go for the built-in set.
+	detectors, err := registry.Default().Without(opts.disable...)
+	if err != nil {
+		return fmt.Errorf("disable-detector: %w (available: %s)",
+			err, strings.Join(registry.Default().Names(), ", "))
+	}
+	scanner := service.NewScanService(detectors.Detectors(), detectors.DirDetectors(), log)
 
 	findings, err := scanner.Scan(ctx, opts.directory, port.ScanOptions{
-		Exclude:       append(builtinExcludes, opts.exclude...),
+		Exclude:       slices.Concat(builtinExcludes, opts.exclude),
 		ExcludeImages: opts.excludeImages,
 	})
 	if err != nil {
@@ -142,10 +134,14 @@ func run(ctx context.Context, opts options) error {
 		reporters = append(reporters, reporter.NewJSONFile(opts.outputFile))
 	}
 
+	// Every reporter runs even when an earlier one fails, so a broken JSON
+	// path does not also cost the caller the stdout report.
+	var reportErrs []error
 	for _, r := range reporters {
-		if err := r.Report(findings); err != nil {
-			log.Error("reporter error", zap.Error(err))
-		}
+		reportErrs = append(reportErrs, r.Report(findings))
+	}
+	if err := errors.Join(reportErrs...); err != nil {
+		return fmt.Errorf("report: %w", err)
 	}
 
 	if len(findings) == 0 && !opts.allowEmpty {

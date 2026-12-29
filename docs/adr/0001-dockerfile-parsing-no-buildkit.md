@@ -107,10 +107,11 @@ spike above and can be revisited independently:
   render Helm templates. Node-walking keyed on `apiVersion`/`kind` and known
   container `image:` paths is sufficient and adds zero dependencies.
 - **Reference validation**: keep `github.com/google/go-containerregistry`
-  (already used by `internal/adapter/imageref`). Do **not** add
+  (already used by `pkg/imageref`). Do **not** add
   `github.com/distribution/reference` — it would be a second grammar for a job
   already covered.
 - **Terraform (HCL)**: the only remaining specialist whose accuracy genuinely
-  benefits from a parser (`github.com/hashicorp/hcl/v2`). Deferred; the payoff is
-  the least certain and the dependency is not free. Decide separately if/when
-  Terraform precision becomes a priority.
+  benefits from a parser (`github.com/hashicorp/hcl/v2`). Deferred at the time
+  of this ADR and decided since: the Terraform detector parses and evaluates
+  with `hcl/v2`. See the package documentation of
+  `internal/adapter/terraform`.

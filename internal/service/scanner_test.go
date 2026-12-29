@@ -4,14 +4,17 @@ import (
 	"context"
 	"errors"
 	"io/fs"
+	"maps"
+	"slices"
+	"strings"
 	"testing"
 	"testing/fstest"
 
 	"go.uber.org/zap"
 
-	"github.com/malachowski-labs/oci-image-detector/internal/domain"
-	"github.com/malachowski-labs/oci-image-detector/internal/port"
 	"github.com/malachowski-labs/oci-image-detector/internal/service"
+	"github.com/malachowski-labs/oci-image-detector/pkg/domain"
+	"github.com/malachowski-labs/oci-image-detector/pkg/port"
 )
 
 // --- test doubles ---
@@ -24,7 +27,8 @@ type stubDetector struct {
 	err     error
 }
 
-func (d *stubDetector) Name() string { return d.name }
+func (d *stubDetector) Name() string    { return d.name }
+func (d *stubDetector) Tier() port.Tier { return port.TierSpecialist }
 func (d *stubDetector) Match(p string) bool {
 	return len(p) >= len(d.suffix) && p[len(p)-len(d.suffix):] == d.suffix
 }
@@ -37,15 +41,36 @@ func (d *stubDetector) Detect(p string, _ []byte) ([]domain.Finding, error) {
 	return out, d.err
 }
 
-// stubDirDetector claims directories whose path has the given suffix.
+// stubContentDetector is a stubDetector that also matches on content: it
+// claims files whose content has the given prefix.
+type stubContentDetector struct {
+	stubDetector
+	prefix string
+}
+
+func (d *stubContentDetector) MatchContent(_ string, content []byte) bool {
+	return strings.HasPrefix(string(content), d.prefix)
+}
+
+// stubFallback is a stubDetector in the fallback tier.
+type stubFallback struct{ stubDetector }
+
+func (d *stubFallback) Tier() port.Tier { return port.TierFallback }
+
+// stubDirDetector matches directories whose path has the given suffix and
+// owns files whose path has the given suffix.
 type stubDirDetector struct {
 	name      string
 	dirSuffix string
+	ownSuffix string
 	results   []domain.Finding
 	err       error
 }
 
 func (d *stubDirDetector) Name() string { return d.name }
+func (d *stubDirDetector) Owns(p string) bool {
+	return d.ownSuffix != "" && strings.HasSuffix(p, d.ownSuffix)
+}
 func (d *stubDirDetector) MatchDir(dirPath string, _ []fs.DirEntry) bool {
 	return len(dirPath) >= len(d.dirSuffix) &&
 		dirPath[len(dirPath)-len(d.dirSuffix):] == d.dirSuffix
@@ -121,6 +146,45 @@ func TestScanFS_firstDetectorWins(t *testing.T) {
 	}
 }
 
+func TestScanFS_contentMatcher(t *testing.T) {
+	// All three detectors accept the .yaml path. The one that claims by path
+	// alone wins; the content matcher comes next, and only for content it
+	// accepts; the fallback takes the rest. The detectors are deliberately
+	// passed with the content matcher first: its position must not matter.
+	byContent := &stubContentDetector{
+		stubDetector: stubDetector{name: "content", suffix: ".yaml", results: []domain.Finding{{Ref: ref("c:1")}}},
+		prefix:       "kind:",
+	}
+	byPath := &stubDetector{name: "path", suffix: "values.yaml", results: []domain.Finding{{Ref: ref("p:1")}}}
+	fallback := &stubFallback{stubDetector{name: "fallback", suffix: "", results: []domain.Finding{{Ref: ref("f:1")}}}}
+
+	fsys := fstest.MapFS{
+		"values.yaml": {Data: []byte("kind: Pod")},
+		"deploy.yaml": {Data: []byte("kind: Pod")},
+		"other.yaml":  {Data: []byte("foo: bar")},
+		"notes.txt":   {Data: []byte("kind: Pod")},
+	}
+	findings, err := newService([]port.Detector{byContent, byPath, fallback}, nil).
+		ScanFS(context.Background(), fsys, port.ScanOptions{})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	got := map[string]string{}
+	for _, f := range findings {
+		got[f.FilePath] = f.Ref.Raw
+	}
+	want := map[string]string{
+		"values.yaml": "p:1", // claimed by path, despite matching content
+		"deploy.yaml": "c:1", // claimed by content
+		"other.yaml":  "f:1", // content declined
+		"notes.txt":   "f:1", // path declined by the content matcher
+	}
+	if !maps.Equal(got, want) {
+		t.Errorf("findings by file = %v, want %v", got, want)
+	}
+}
+
 func TestScanFS_dirDetector_claimsDirectory(t *testing.T) {
 	fsys := fstest.MapFS{
 		"infra/main.tf":  {Data: []byte(`image = "nginx:latest"`)},
@@ -164,13 +228,14 @@ func TestScanFS_dirDetector_claimsDirectory(t *testing.T) {
 
 func TestScanFS_dirDetector_noDoubleReport(t *testing.T) {
 	// The generic file detector also matches .tf — it must not fire because
-	// fs.SkipDir prevents WalkDir from descending into the claimed directory.
+	// the dir-detector owns those files.
 	fsys := fstest.MapFS{
 		"infra/main.tf": {Data: []byte(`image = "nginx:latest"`)},
 	}
 	dirDet := &stubDirDetector{
 		name:      "terraform",
 		dirSuffix: "infra",
+		ownSuffix: ".tf",
 		results:   []domain.Finding{{Ref: ref("nginx:latest"), Line: 1, FilePath: "main.tf"}},
 	}
 	fileDet := &stubDetector{
@@ -185,6 +250,87 @@ func TestScanFS_dirDetector_noDoubleReport(t *testing.T) {
 	}
 	if len(findings) != 1 {
 		t.Errorf("expected 1 finding (no double-report), got %d", len(findings))
+	}
+}
+
+func TestScanFS_dirDetector_scanRoot(t *testing.T) {
+	// A dir-detector must be offered the scan root itself, not only the
+	// directories below it.
+	fsys := fstest.MapFS{"main.tf": {Data: []byte("x")}}
+	dirDet := &stubDirDetector{
+		name:      "terraform",
+		dirSuffix: ".",
+		ownSuffix: ".tf",
+		results:   []domain.Finding{{Ref: ref("nginx:latest"), Line: 1, FilePath: "main.tf"}},
+	}
+	findings, err := newService(nil, []port.DirectoryAwareDetector{dirDet}).
+		ScanFS(context.Background(), fsys, port.ScanOptions{})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(findings) != 1 || findings[0].FilePath != "main.tf" {
+		t.Errorf("expected one finding at main.tf, got %v", findings)
+	}
+}
+
+func TestScanFS_dirDetector_leavesOtherFilesAndSubdirs(t *testing.T) {
+	// A matching directory hides only the files its dir-detector owns: a
+	// sibling file and a nested directory are still scanned.
+	fsys := fstest.MapFS{
+		"infra/main.tf":              {Data: []byte("x")},
+		"infra/Dockerfile":           {Data: []byte("FROM alpine:3")},
+		"infra/modules/a/main.tf":    {Data: []byte("x")},
+		"infra/modules/a/Dockerfile": {Data: []byte("FROM alpine:3")},
+	}
+	dirDet := &stubDirDetector{
+		name:      "terraform",
+		dirSuffix: "infra",
+		ownSuffix: ".tf",
+		results:   []domain.Finding{{Ref: ref("nginx:latest"), Line: 1, FilePath: "main.tf"}},
+	}
+	nested := &stubDirDetector{
+		name:      "nested",
+		dirSuffix: "modules/a",
+		results:   []domain.Finding{{Ref: ref("redis:7"), Line: 1, FilePath: "main.tf"}},
+	}
+	fileDet := &stubDetector{
+		name:    "dockerfile",
+		suffix:  "Dockerfile",
+		results: []domain.Finding{{Ref: ref("alpine:3"), Line: 1}},
+	}
+	findings, err := newService([]port.Detector{fileDet}, []port.DirectoryAwareDetector{dirDet, nested}).
+		ScanFS(context.Background(), fsys, port.ScanOptions{})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	var got []string
+	for _, f := range findings {
+		got = append(got, f.FilePath)
+	}
+	want := []string{"infra/Dockerfile", "infra/main.tf", "infra/modules/a/Dockerfile", "infra/modules/a/main.tf"}
+	if !slices.Equal(got, want) {
+		t.Errorf("finding paths = %v, want %v", got, want)
+	}
+}
+
+func TestScanFS_dirDetector_ownedFileInUnmatchedDir(t *testing.T) {
+	// An owned file is held back from file-level detectors even when its
+	// directory did not match.
+	fsys := fstest.MapFS{"lone/terraform.tfvars": {Data: []byte("x")}}
+	dirDet := &stubDirDetector{name: "terraform", dirSuffix: "infra", ownSuffix: ".tfvars"}
+	fileDet := &stubDetector{
+		name:    "generic",
+		suffix:  "",
+		results: []domain.Finding{{Ref: ref("nginx:latest"), Line: 1}},
+	}
+	findings, err := newService([]port.Detector{fileDet}, []port.DirectoryAwareDetector{dirDet}).
+		ScanFS(context.Background(), fsys, port.ScanOptions{})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(findings) != 0 {
+		t.Errorf("expected no findings for an owned file, got %v", findings)
 	}
 }
 

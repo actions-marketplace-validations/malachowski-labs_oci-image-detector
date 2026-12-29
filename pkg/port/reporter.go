@@ -1,12 +1,8 @@
 package port
 
 import (
-	"github.com/malachowski-labs/oci-image-detector/internal/domain"
+	"github.com/malachowski-labs/oci-image-detector/pkg/domain"
 )
-
-// Reporter is a driven port implemented by output adapters (human-readable
-// stdout, JSON file). The ScanService calls Report once with the complete,
-// sorted slice of findings after the scan finishes.
 
 // Reporter is a driven port implemented by output adapters (human-readable
 // stdout, JSON file). The ScanService calls Report once with the complete,

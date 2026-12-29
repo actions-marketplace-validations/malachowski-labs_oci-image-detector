@@ -3,8 +3,7 @@ package imageref_test
 import (
 	"testing"
 
-	"github.com/malachowski-labs/oci-image-detector/internal/adapter/imageref"
-	"github.com/malachowski-labs/oci-image-detector/internal/domain"
+	"github.com/malachowski-labs/oci-image-detector/pkg/imageref"
 )
 
 func TestParse(t *testing.T) {
@@ -167,52 +166,21 @@ func TestCandidates(t *testing.T) {
 	}
 }
 
-func TestLooksLikeImage(t *testing.T) {
-	parsedWithSlash := imageref.Parse("ghcr.io/org/app:v1")
-	parsedWithColon := imageref.Parse("nginx:1.25")
-	parsedBareWord := imageref.Parse("enabled") // parses as library/enabled:latest — must be rejected
-	unparsedWithColon := domain.NewImageRef("${var.image}:v1")
-	unparsedNoColon := domain.NewImageRef("${var.something}")
-
+func TestIsSourceFile(t *testing.T) {
 	cases := []struct {
-		name string
-		ref  domain.ImageRef
+		raw  string
 		want bool
 	}{
-		{"parsed with slash", parsedWithSlash, true},
-		{"parsed with colon", parsedWithColon, true},
-		{"parsed bare word", parsedBareWord, false},
-		{"unparsed with colon", unparsedWithColon, true},
-		{"unparsed no colon", unparsedNoColon, false},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := imageref.LooksLikeImage(tc.ref); got != tc.want {
-				t.Errorf("LooksLikeImage(%q parsed=%v) = %v, want %v",
-					tc.ref.Raw, tc.ref.Parsed, got, tc.want)
-			}
-		})
-	}
-}
-
-func TestIsIgnoredLine(t *testing.T) {
-	cases := []struct {
-		line string
-		want bool
-	}{
-		{`// "localhost:5000/image:v1" -> "localhost:5000/image"  // oci-image-detector:ignore`, true},
-		{`FROM nginx:latest  # oci-image-detector:ignore`, true},
-		{`image = "gcr.io/proj/app:v1"  # oci-image-detector:ignore`, true},
-		{`ghcr.io/org/app:v1`, false},
-		{`# oci-image-detector:ignoreXYZ is not a match`, false},
-		{`oci-image-detector:ignore`, true}, // annotation without leading comment marker
+		{"github.com/org/repo/cmd/main.go:47", true},
+		{"example.com/pkg/app/handler.py:12", true},
+		{"ghcr.io/org/app:v1", false},
+		{"gcr.io/proj/redis:7", false},          // integer tag, not a line number
+		{"ghcr.io/org/app.go/server:v1", false}, // extension on an inner segment
+		{"quay.io/org/app.v2:20", false},        // not a source-file extension
 	}
 	for _, tc := range cases {
-		t.Run(tc.line, func(t *testing.T) {
-			if got := imageref.IsIgnoredLine(tc.line); got != tc.want {
-				t.Errorf("IsIgnoredLine(%q) = %v, want %v", tc.line, got, tc.want)
-			}
-		})
+		if got := imageref.IsSourceFile(imageref.Parse(tc.raw)); got != tc.want {
+			t.Errorf("IsSourceFile(%q) = %v, want %v", tc.raw, got, tc.want)
+		}
 	}
 }
